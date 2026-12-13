@@ -43,7 +43,7 @@ footer{font-size:12px;color:#99a6b1;margin:21px 0;overflow-wrap:anywhere}
 <path id="r" d="M0-12V-30M0 12V30M12 0H30M-12 0H-30"/>
 <use href="#r" transform="rotate(45)"/><use href="#r" transform="rotate(22.5) scale(.74)"/><use href="#r" transform="rotate(67.5) scale(.74)"/></g><circle fill="currentColor" r="4"/></svg>
 <div><h1>SUPERNOVA</h1><small>Donner StarryKey 37 Play</small></div></div>
-<span class="tag">v0.1.0-alpha.1</span></header>
+<span class="tag">v0.1.0-alpha.1 · MIDI fix</span></header>
 <section style="max-width:600px;margin:0 auto;text-align:center;padding:32px 23px">
 <h2>Install SUPERNOVA</h2>
 <p>Connect your Donner StarryKey 37 Play via USB in desktop Chrome.</p>
@@ -305,24 +305,52 @@ class Updater {
     this.seen = new Set();                            // ((2.2, #83) the MIDI inputs a wait saw: said when nothing came)
   }
 
-  // Only one matching physical keyboard may be connected. Disconnect virtual doubles too.
+  // Discover by read-only firmware handshake, not by the number of MIDI ports.
   pairs(){
     const candidate=p=>p.state==="connected" && /fm-1|fmini|smk|elite|mke-p37|starry|felucca|supernova|sloop|sinco|usb-midi/i.test(p.name||"");
     const ins=[...this.access.inputs.values()].filter(candidate);
     const outs=[...this.access.outputs.values()].filter(candidate);
-    if(ins.length>1||outs.length>1)throw fail("multiple","Multiple MIDI devices found. Disconnect all but this StarryKey and close MIDI apps.");
-    return ins.length===1 && outs.length===1 && ins[0].name===outs[0].name ? [ins[0],outs[0]] : null;
+    return outs.flatMap(output=>ins.map(input=>[input,output]));
   }
   async find(filter){
-    const pair=this.pairs();
-    if (!pair) return null;
-    const [input,output]=pair;
-    try {await input.open();await output.open();}catch(_){return null;}
+    const pairs=this.pairs();
+    if(!pairs.length)return null;
+    const accepted=id=>[PREVIOUS,LOADER,LIVE].includes(id.text);
+    const matches=[];
+    // Probe each output once, listening on all candidate inputs simultaneously.
+    for(const output of [...new Set(pairs.map(p=>p[1]))]){
+      const links=[];
+      try{
+        await output.open();
+        for(const [input,out] of pairs){
+          if(out!==output)continue;
+          try{await input.open();links.push(new Link(input,output));}catch(_){}
+        }
+        if(!links.length)continue;
+        if(!links[0].send(HS_QUERY))continue;
+        const replies=await Promise.all(links.map(async link=>{
+          const deadline=Date.now()+1200;
+          while(Date.now()<deadline){
+            const p=await link.read(deadline-Date.now());
+            if(!p)break;
+            const id=parseIdentity(p);
+            if(id&&accepted(id))return {input:link.input,output,id};
+          }
+          return null;
+        }));
+        for(const reply of replies)if(reply)matches.push(reply);
+      }catch(_){}finally{for(const link of links)link.close();}
+    }
+    if(matches.length>1){
+      throw fail("multiple","More than one MIDI route actually answered the SUPERNOVA firmware query: "+matches.map(m=>(m.input.name||m.input.id)+" / "+(m.output.name||m.output.id)).join("; ")+". Disconnect other keyboards or disable duplicate MIDI routes.");
+    }
+    if(!matches.length || (filter&&!filter(matches[0].id)))return null;
+    const {input,output,id}=matches[0];
     const link=new Link(input,output);
-    const id=await handshake(link,2);
-    if(id&&(!filter||filter(id)))return {link,id,name:input.name};
-    link.close();
-    return null;
+    // Reconfirm the exact selected route before returning it for any write.
+    const fresh=await handshake(link,2);
+    if(!fresh||fresh.text!==id.text){link.close();return null;}
+    return {link,id:fresh,name:input.name};
   }
   async waitFor(filter, ms) {
     const end = Date.now() + ms;
@@ -369,8 +397,8 @@ class Updater {
 
   // Only this build's protected loader is allowed to perform step 2.
   async begin(dev, expected){
-    const pair=this.pairs();
-    if(!pair || pair[0]!==dev.link.input || pair[1]!==dev.link.output ||
+    const pair=this.pairs().some(([input,output])=>input===dev.link.input && output===dev.link.output);
+    if(!pair ||
        dev.id.text!==expected || dev.link.lost || !dev.link.send(UPGRADE))
         throw fail("changed","The device changed or disconnected. Check the connection again.");
     await sleep(2000);
