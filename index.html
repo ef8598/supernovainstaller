@@ -43,13 +43,14 @@ footer{font-size:12px;color:#99a6b1;margin:21px 0;overflow-wrap:anywhere}
 <path id="r" d="M0-12V-30M0 12V30M12 0H30M-12 0H-30"/>
 <use href="#r" transform="rotate(45)"/><use href="#r" transform="rotate(22.5) scale(.74)"/><use href="#r" transform="rotate(67.5) scale(.74)"/></g><circle fill="currentColor" r="4"/></svg>
 <div><h1>SUPERNOVA</h1><small>Donner StarryKey 37 Play</small></div></div>
-<span class="tag">v0.1.0-alpha.1 · MIDI fix</span></header>
+<span class="tag">v0.1.0-alpha.1 · Installer 4</span></header>
 <section style="max-width:600px;margin:0 auto;text-align:center;padding:32px 23px">
 <h2>Install SUPERNOVA</h2>
 <p>Connect your Donner StarryKey 37 Play via USB in desktop Chrome.</p>
 <p style="font-size:13px">Requires SLOOP Pro 2.8.4 and the Donner V016 bootloader. Untested alpha; installation may erase settings or render the keyboard unusable. Only connect the specified model.</p>
 <div id="actions" style="justify-content:center"><button id="install" disabled style="font-size:18px;padding:16px 30px">Install SUPERNOVA</button></div>
 <p style="font-size:12px">Allow MIDI access. Keep USB and power connected throughout the update.</p>
+<div id="routeChoice" hidden style="margin-top:18px;text-align:left"><p>Choose your StarryKey MIDI port:</p><select id="routeSelect" style="width:100%;padding:12px;margin:8px 0;font:inherit"></select><button id="routeUse">Use selected port</button> <button id="routeCancel" style="background:#35414a;color:white">Cancel</button></div>
 <div id="checks" style="justify-items:center;margin-top:15px"><span id="package">Firmware integrity</span><span id="device">Keyboard identity</span></div>
 </section>
 <div class="status" role="status" aria-live="polite" id="status"><h3 id="state">Waiting</h3><p id="message">Checking embedded firmware…</p><progress max="100" value="0" id="bar" hidden></progress></div>
@@ -341,11 +342,17 @@ class Updater {
         for(const reply of replies)if(reply)matches.push(reply);
       }catch(_){}finally{for(const link of links)link.close();}
     }
-    if(matches.length>1){
-      throw fail("multiple","More than one MIDI route actually answered the SUPERNOVA firmware query: "+matches.map(m=>(m.input.name||m.input.id)+" / "+(m.output.name||m.output.id)).join("; ")+". Disconnect other keyboards or disable duplicate MIDI routes.");
-    }
-    if(!matches.length || (filter&&!filter(matches[0].id)))return null;
-    const {input,output,id}=matches[0];
+    const valid=matches.filter(m=>!filter||filter(m.id));
+    if(!valid.length)return null;
+    // Multiple input aliases on a single output do not mean multiple keyboards.
+    // Only require a choice if distinct output routes actually respond.
+    const routes=[...new Set(valid.map(m=>m.output))].map(out=>{
+      const alternatives=valid.filter(m=>m.output===out);
+      return alternatives.find(m=>m.input.name===out.name)||alternatives[0];
+    });
+    const selected=routes.length===1?routes[0]:await chooseRoute(routes);
+    if(!selected)throw fail("cancelled","MIDI route selection cancelled. No new write started.");
+    const {input,output,id}=selected;
     const link=new Link(input,output);
     // Reconfirm the exact selected route before returning it for any write.
     const fresh=await handshake(link,2);
@@ -450,6 +457,23 @@ function notice(title,text,warn=false,n=null){
   $("state").textContent=title;$("message").textContent=text;
   $("status").classList.toggle("warn",warn);$("bar").hidden=n===null;
   if(n!==null){if(n<0)$("bar").removeAttribute("value");else $("bar").value=n;}
+}
+function chooseRoute(routes){
+  return new Promise(resolve=>{
+    const select=$("routeSelect"),box=$("routeChoice");
+    select.replaceChildren();
+    for(let i=0;i<routes.length;i++){
+      const m=routes[i],opt=document.createElement("option");
+      opt.value=String(i);
+      opt.textContent=(m.output.name||m.output.id)+" → "+(m.input.name||m.input.id)+" ("+m.id.text+") ["+(i+1)+"]";
+      select.append(opt);
+    }
+    box.hidden=false;
+    notice("Choose MIDI port","Multiple responding output routes found. Select your connected StarryKey to continue.");
+    function finish(value){box.hidden=true;$("routeUse").onclick=null;$("routeCancel").onclick=null;resolve(value);}
+    $("routeUse").onclick=()=>finish(routes[Number(select.value)]);
+    $("routeCancel").onclick=()=>finish(null);
+  });
 }
 function controls(){
   $("install").disabled=busy || !image || finished;
